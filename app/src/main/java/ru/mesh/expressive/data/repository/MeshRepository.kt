@@ -616,91 +616,6 @@ class MeshRepository(val sessionManager: SessionManager) {
 
     private val _cachedSubjectRanksMap = java.util.concurrent.ConcurrentHashMap<Long, List<AcademicClassRankItem>>()
     private val _cachedLessonRanksMap = java.util.concurrent.ConcurrentHashMap<String, List<AcademicClassRankItem>>()
-    private val personDataNameCache = java.util.concurrent.ConcurrentHashMap<String, String>()
-    @Volatile private var isGamificationProfileEndpointUnavailable = false
-
-    private data class ResolvedClassmateIdentity(
-        val displayName: String,
-        val gamificationId: String,
-        val profileId: Long
-    )
-
-    private fun extractPersonNameFromJson(el: com.google.gson.JsonElement?): String {
-        val root = el?.takeIf { it.isJsonObject }?.asJsonObject ?: return ""
-        val obj = listOf("person", "data", "payload", "profile")
-            .firstNotNullOfOrNull { key -> root.get(key)?.takeIf { it.isJsonObject }?.asJsonObject }
-            ?: root
-        val ln = (obj.get("last_name") ?: obj.get("lastName"))?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
-        val fn = (obj.get("first_name") ?: obj.get("firstName"))?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
-        val fullName = (obj.get("full_name") ?: obj.get("fullName") ?: obj.get("fio"))?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
-        return when {
-            ln.isNotBlank() && fn.isNotBlank() -> "$fn $ln"
-            fn.isNotBlank() -> fn
-            ln.isNotBlank() -> ln
-            fullName.isNotBlank() -> fullName
-            else -> ""
-        }
-    }
-
-    private suspend fun resolveClassmateIdentity(
-        bearerToken: String,
-        dynamicProfileId: Long,
-        guid: String,
-        classmatesByPid: Map<Long, ClassmateItem>,
-        classmatesByGamif: Map<String, ClassmateItem>
-    ): ResolvedClassmateIdentity {
-        if (guid.isBlank()) return ResolvedClassmateIdentity("", "", 0L)
-        var name = ""
-        var gamifId = ""
-        var pid = 0L
-
-        if (!isGamificationProfileEndpointUnavailable) {
-            try {
-                val profResp = MeshNetworkClient.gamificationApi.getGamificationProfile(
-                    token = bearerToken,
-                    profileId = dynamicProfileId,
-                    subsystem = RegionRegistry.currentRegion.mesSubsystem,
-                    clientType = "diary-mobile",
-                    personId = guid
-                )
-                if (profResp.isSuccessful && profResp.body() != null) {
-                    val p = profResp.body()!!
-                    val fn = p.firstName.orEmpty()
-                    val ln = p.lastName.orEmpty()
-                    gamifId = p.gamificationId.orEmpty()
-                    pid = p.id ?: 0L
-                    val cm = classmatesByPid[pid] ?: classmatesByGamif[gamifId]
-                    val fullLn = cm?.lastName?.ifBlank { ln } ?: ln
-                    name = if (fn.isNotBlank()) "$fn $fullLn".trim() else ""
-                } else if (profResp.code() == 404) {
-                    isGamificationProfileEndpointUnavailable = true
-                }
-            } catch (_: Exception) {}
-        }
-
-        if (name.isBlank()) {
-            val cached = personDataNameCache[guid.lowercase()]
-            if (!cached.isNullOrBlank()) {
-                name = cached
-            } else {
-                try {
-                    val pdResp = MeshExtendedNetworkClient.additionalServicesApi.getPersonData(
-                        token = bearerToken,
-                        personId = guid
-                    )
-                    if (pdResp.isSuccessful && pdResp.body() != null) {
-                        val parsed = extractPersonNameFromJson(pdResp.body())
-                        if (parsed.isNotBlank()) {
-                            personDataNameCache[guid.lowercase()] = parsed
-                            name = parsed
-                        }
-                    }
-                } catch (_: Exception) {}
-            }
-        }
-
-        return ResolvedClassmateIdentity(name, gamifId, pid)
-    }
 
     private fun extractHomeworkDescriptionFromLessonJson(lObj: com.google.gson.JsonObject): String? {
         val parts = mutableListOf<String>()
@@ -864,17 +779,43 @@ class MeshRepository(val sessionManager: SessionManager) {
         return 0.0
     }
 
+    private fun mapClassRanks(
+        rows: List<ClassRankPersonItem>,
+        currentUserGuid: String,
+        lessonMark: Int? = null
+    ): List<AcademicClassRankItem> = rows.map { row ->
+        val isMe = currentUserGuid.isNotBlank() && row.personId.equals(currentUserGuid, ignoreCase = true)
+        val myLessonMark = lessonMark?.takeIf { isMe && it > 0 }
+        val rank = row.rank
+        AcademicClassRankItem(
+            rankPlace = rank?.rankPlace ?: if (lessonMark == null) 0 else 1,
+            averageMark = myLessonMark?.toDouble() ?: rank?.averageMarkFive ?: 0.0,
+            rankStatus = rank?.rankStatus ?: "stable",
+            rankPlace30 = rank?.rankPlace30 ?: 0,
+            averageMark30 = rank?.averageMarkFive30 ?: 0.0,
+            rankStatus30 = rank?.rankStatus30 ?: "stable",
+            isCurrentUser = isMe,
+            personId = currentUserGuid.takeIf { isMe }.orEmpty(),
+            displayName = if (isMe) "Вы" else "Одноклассник",
+            lessonMark = myLessonMark
+        )
+    }
+
     private fun sortServerRankItems(
         items: List<AcademicClassRankItem>,
         currentUserGuid: String
     ): List<AcademicClassRankItem> {
-        if (items.isEmpty()) return emptyList()
-
         val normalized = items.map { item ->
             val isCurrent = item.isCurrentUser ||
-                (currentUserGuid.isNotBlank() && item.personId.equals(currentUserGuid, ignoreCase = true)) ||
-                item.displayName.contains("(Вы)", ignoreCase = true)
-            if (isCurrent && !item.isCurrentUser) item.copy(isCurrentUser = true) else item
+                (currentUserGuid.isNotBlank() && item.personId.equals(currentUserGuid, ignoreCase = true))
+            item.copy(
+                isCurrentUser = isCurrent,
+                personId = currentUserGuid.takeIf { isCurrent }.orEmpty(),
+                imageId = null,
+                displayName = if (isCurrent) "Вы" else "Одноклассник",
+                gamificationId = "",
+                profileId = 0L
+            )
         }
 
         val rated = normalized
@@ -3285,60 +3226,13 @@ class MeshRepository(val sessionManager: SessionManager) {
                     val avgMark = myItem?.rank?.averageMarkFive ?: 0.0
                     val rankDelta = if (myItem?.rank?.rankStatus.equals("UP", ignoreCase = true)) 1 else if (myItem?.rank?.rankStatus.equals("DOWN", ignoreCase = true)) -1 else 0
 
-                    val classmatesMap = _classmates.value.associateBy { it.profileId }
-                    val classmatesGamifMap = _classmates.value.associateBy { it.gamificationId }
-
-                    val academicItems = coroutineScope {
-                        rankList.map { item ->
-                            async(Dispatchers.IO) {
-                                val isMe = item.personId.equals(effectiveGuid, ignoreCase = true)
-                                val place = item.rank?.rankPlace ?: 0
-                                val guid = item.personId.orEmpty()
-
-                                var name = if (isMe) "${_studentProfile.value.lastName} ${_studentProfile.value.firstName} (Вы)" else ""
-                                var gamifId = if (isMe) _gamificationProfile.value.gamificationId.orEmpty() else ""
-                                var pid = if (isMe) dynamicProfileId else 0L
-
-                                if (!isMe && guid.isNotBlank()) {
-                                    val resolved = resolveClassmateIdentity(
-                                        bearerToken = bearerToken,
-                                        dynamicProfileId = dynamicProfileId,
-                                        guid = guid,
-                                        classmatesByPid = classmatesMap,
-                                        classmatesByGamif = classmatesGamifMap
-                                    )
-                                    name = resolved.displayName
-                                    gamifId = resolved.gamificationId
-                                    pid = resolved.profileId
-                                }
-
-                                AcademicClassRankItem(
-                                    rankPlace = place,
-                                    averageMark = item.rank?.averageMarkFive ?: 0.0,
-                                    rankStatus = item.rank?.rankStatus ?: "stable",
-                                    rankPlace30 = item.rank?.rankPlace30 ?: 0,
-                                    averageMark30 = item.rank?.averageMarkFive30 ?: 0.0,
-                                    rankStatus30 = item.rank?.rankStatus30 ?: "stable",
-                                    isCurrentUser = isMe,
-                                    personId = guid,
-                                    imageId = item.imageId,
-                                    displayName = name,
-                                    gamificationId = gamifId,
-                                    profileId = pid
-                                )
-                            }
-                        }.awaitAll()
-                    }.mapIndexed { idx, it ->
-                        if (it.displayName.isBlank()) {
-                            it.copy(displayName = "Ученик ${idx + 1}")
-                        } else it
-                    }
-
-                    val reconciledAcademicItems = sortServerRankItems(academicItems, effectiveGuid)
+                    val reconciledAcademicItems = sortServerRankItems(
+                        mapClassRanks(rankList, effectiveGuid), effectiveGuid
+                    )
 
                     _academicClassRanks.value = reconciledAcademicItems
                     sessionManager.cachedAcademicClassRanks = reconciledAcademicItems
-                    android.util.Log.d("MeshRating", "Successfully loaded and resolved ${reconciledAcademicItems.size} academic ranks!")
+                    android.util.Log.d("MeshRating", "Successfully loaded ${reconciledAcademicItems.size} academic ranks!")
 
                     val myItemInReconciled = reconciledAcademicItems.find { it.isCurrentUser }
                     val finalClassRank = myItemInReconciled?.rankPlace?.takeIf { it > 0 } ?: classRank
@@ -3357,59 +3251,6 @@ class MeshRepository(val sessionManager: SessionManager) {
                     if (finalAvgMark > 0.0) {
                         _studentProfile.update { it.copy(gpa = finalAvgMark) }
                         sessionManager.cachedProfile = _studentProfile.value
-                    }
-
-                    // Также обновляем рейтинг и средний балл в списке одноклассников
-                    if (reconciledAcademicItems.isNotEmpty()) {
-                        if (_classmates.value.isEmpty()) {
-                            val fallbackFromRanks = reconciledAcademicItems.mapIndexed { idx, item ->
-                                val isMe = item.isCurrentUser || item.personId.equals(effectiveGuid, ignoreCase = true)
-                                val firstName: String
-                                val lastName: String
-                                if (isMe) {
-                                    firstName = _studentProfile.value.firstName
-                                    lastName = _studentProfile.value.lastName
-                                } else {
-                                    val cleanName = item.displayName.removeSuffix(" (Вы)").trim()
-                                    val parts = cleanName.split(" ", limit = 2)
-                                    firstName = parts.getOrNull(0).orEmpty()
-                                    lastName = parts.getOrNull(1).orEmpty()
-                                }
-                                val safeProfileId = if (item.profileId != 0L) {
-                                    item.profileId
-                                } else {
-                                    (item.personId.ifBlank { "rank_$idx" }.hashCode().toLong() and 0x7FFFFFFFL).coerceAtLeast(1L) + idx
-                                }
-                                ClassmateItem(
-                                    profileId = safeProfileId,
-                                    gamificationId = item.gamificationId,
-                                    contingentGuid = item.personId,
-                                    firstName = firstName,
-                                    lastName = lastName,
-                                    rank = item.rankPlace,
-                                    spentStars = 0,
-                                    averageMark = item.averageMark,
-                                    isBirthdayToday = false,
-                                    isCurrentUser = isMe
-                                )
-                            }
-                            _classmates.value = fallbackFromRanks
-                            sessionManager.cachedClassmates = fallbackFromRanks
-                        } else {
-                            val rankByPid = reconciledAcademicItems.associateBy { it.profileId }
-                            val rankByGamif = reconciledAcademicItems.associateBy { it.gamificationId }
-                            val updated = _classmates.value.map { mate ->
-                                val foundRank = rankByPid[mate.profileId] ?: rankByGamif[mate.gamificationId]
-                                if (foundRank != null) {
-                                    mate.copy(
-                                        rank = foundRank.rankPlace,
-                                        averageMark = foundRank.averageMark
-                                    )
-                                } else mate
-                            }
-                            _classmates.value = updated
-                            sessionManager.cachedClassmates = updated
-                        }
                     }
                 }
             }
@@ -4489,7 +4330,6 @@ class MeshRepository(val sessionManager: SessionManager) {
         val effectiveClassUnitId = if (_studentProfile.value.classUnitId > 0) _studentProfile.value.classUnitId else sessionManager.classUnitId
         val requestDate = targetDate?.takeIf { it.isNotBlank() }
             ?: SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
-        val dynamicProfileId = sessionManager.profileId.toLongOrNull() ?: 0L
 
         try {
             val ratingResp = MeshNetworkClient.ratingApi.getClassRank(
@@ -4503,63 +4343,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             )
             if (ratingResp.isSuccessful && ratingResp.body() != null) {
                 val rankList = ratingResp.body()!!
-                val classmatesMap = _classmates.value.associateBy { it.profileId }
-                val classmatesGamifMap = _classmates.value.associateBy { it.gamificationId }
-                val cachedRanksMap = _academicClassRanks.value.associateBy { it.personId }
-
-                val items = coroutineScope {
-                    rankList.map { item ->
-                        async(Dispatchers.IO) {
-                            val isMe = item.personId.equals(effectiveGuid, ignoreCase = true)
-                            val place = item.rank?.rankPlace ?: 0
-                            val guid = item.personId.orEmpty()
-
-                            val existing = cachedRanksMap[guid]
-                            val rawExistingName = existing?.displayName.orEmpty()
-                            var name = if (rawExistingName.startsWith("Ученик ") || rawExistingName == "Одноклассник") "" else rawExistingName
-                            var gamifId = existing?.gamificationId ?: ""
-                            var pid = existing?.profileId ?: 0L
-
-                            if (isMe) {
-                                name = "${_studentProfile.value.lastName} ${_studentProfile.value.firstName} (Вы)"
-                                gamifId = _gamificationProfile.value.gamificationId.orEmpty()
-                                pid = dynamicProfileId
-                            } else if (name.isBlank() && guid.isNotBlank()) {
-                                val resolved = resolveClassmateIdentity(
-                                    bearerToken = bearerToken,
-                                    dynamicProfileId = dynamicProfileId,
-                                    guid = guid,
-                                    classmatesByPid = classmatesMap,
-                                    classmatesByGamif = classmatesGamifMap
-                                )
-                                name = resolved.displayName
-                                if (resolved.gamificationId.isNotBlank()) gamifId = resolved.gamificationId
-                                if (resolved.profileId > 0L) pid = resolved.profileId
-                            }
-
-                            AcademicClassRankItem(
-                                rankPlace = place,
-                                averageMark = item.rank?.averageMarkFive ?: 0.0,
-                                rankStatus = item.rank?.rankStatus ?: "stable",
-                                rankPlace30 = item.rank?.rankPlace30 ?: 0,
-                                averageMark30 = item.rank?.averageMarkFive30 ?: 0.0,
-                                rankStatus30 = item.rank?.rankStatus30 ?: "stable",
-                                isCurrentUser = isMe,
-                                personId = guid,
-                                imageId = item.imageId,
-                                displayName = name,
-                                gamificationId = gamifId,
-                                profileId = pid
-                            )
-                        }
-                    }.awaitAll()
-                }.mapIndexed { idx, it ->
-                    if (it.displayName.isBlank()) {
-                        it.copy(displayName = "Ученик ${idx + 1}")
-                    } else it
-                }
-
-                val reconciledItems = sortServerRankItems(items, effectiveGuid)
+                val reconciledItems = sortServerRankItems(mapClassRanks(rankList, effectiveGuid), effectiveGuid)
                 if (subjectId != null) {
                     _cachedSubjectRanksMap[subjectId] = reconciledItems
                 }
@@ -4644,7 +4428,6 @@ class MeshRepository(val sessionManager: SessionManager) {
             lesson.markCreatedAt?.take(10) ?: SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
         }
         val cacheKey = "${lessonDate}_${lesson.subjectId}_${lesson.subject}_${lesson.id}"
-        val dynamicProfileId = sessionManager.profileId.toLongOrNull() ?: 0L
         val userLessonMark = lesson.mark ?: 0
 
         _cachedLessonRanksMap[cacheKey]?.let { return@withContext it }
@@ -4682,65 +4465,7 @@ class MeshRepository(val sessionManager: SessionManager) {
             }
 
             if (!rankList.isNullOrEmpty()) {
-                val classmatesByGuid = _classmates.value.associateBy { it.contingentGuid.lowercase() }
-                val classmatesByPid = _classmates.value.associateBy { it.profileId }
-                val classmatesByGamif = _classmates.value.associateBy { it.gamificationId }
-                val cachedRanksMap = _academicClassRanks.value.associateBy { it.personId.lowercase() }
-
-                val items = coroutineScope {
-                    rankList.map { item ->
-                        async(Dispatchers.IO) {
-                            val isMe = item.personId.equals(effectiveGuid, ignoreCase = true)
-                            val guid = item.personId.orEmpty()
-                            val lowerGuid = guid.lowercase()
-
-                            val existing = cachedRanksMap[lowerGuid]
-                            val cm = classmatesByGuid[lowerGuid] ?: (existing?.profileId?.let { classmatesByPid[it] })
-                            val rawExistingName = existing?.displayName.orEmpty()
-                            var name = if (rawExistingName.startsWith("Ученик ") || rawExistingName == "Одноклассник") "" else rawExistingName
-                            var gamifId = existing?.gamificationId ?: cm?.gamificationId.orEmpty()
-                            var pid = existing?.profileId ?: cm?.profileId ?: 0L
-
-                            if (isMe) {
-                                name = "${_studentProfile.value.lastName} ${_studentProfile.value.firstName} (Вы)"
-                                gamifId = _gamificationProfile.value.gamificationId.orEmpty()
-                                pid = dynamicProfileId
-                            } else if (name.isBlank() && cm != null) {
-                                name = "${cm.lastName} ${cm.firstName}".trim()
-                            } else if (name.isBlank() && guid.isNotBlank()) {
-                                val resolved = resolveClassmateIdentity(
-                                    bearerToken = bearerToken,
-                                    dynamicProfileId = dynamicProfileId,
-                                    guid = guid,
-                                    classmatesByPid = classmatesByPid,
-                                    classmatesByGamif = classmatesByGamif
-                                )
-                                name = resolved.displayName
-                                if (resolved.gamificationId.isNotBlank()) gamifId = resolved.gamificationId
-                                if (resolved.profileId > 0L) pid = resolved.profileId
-                            }
-
-                            val serverAvg = item.rank?.averageMarkFive ?: 0.0
-                            val assignedMark: Int? = if (isMe && userLessonMark > 0) userLessonMark else null
-                            val finalScore = if (isMe && userLessonMark > 0) userLessonMark.toDouble() else serverAvg
-
-                            AcademicClassRankItem(
-                                rankPlace = item.rank?.rankPlace ?: 1,
-                                averageMark = finalScore,
-                                rankStatus = item.rank?.rankStatus ?: "stable",
-                                isCurrentUser = isMe,
-                                personId = guid,
-                                imageId = item.imageId,
-                                displayName = if (name.isNotBlank()) name else "Одноклассник",
-                                gamificationId = gamifId,
-                                profileId = pid,
-                                lessonMark = assignedMark
-                            )
-                        }
-                    }.awaitAll()
-                }
-
-                val rankedItems = items.sortedWith(
+                val rankedItems = mapClassRanks(rankList, effectiveGuid, userLessonMark).sortedWith(
                     compareBy<AcademicClassRankItem> { it.rankPlace }
                         .thenByDescending { it.averageMark }
                 )

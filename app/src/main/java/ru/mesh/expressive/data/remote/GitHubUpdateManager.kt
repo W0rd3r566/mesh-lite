@@ -31,7 +31,7 @@ data class GitHubReleaseInfo(
 class GitHubUpdateManager {
 
     companion object {
-        private const val GITHUB_REPO = "ametistik1337/mesh_expressive"
+        private const val GITHUB_REPO = "W0rd3r566/mesh-lite"
         private const val PARALLEL_CHUNKS = 6
         private const val MIN_PARALLEL_BYTES = 1024L * 1024L
         private const val BUFFER_SIZE = 32 * 1024
@@ -59,7 +59,7 @@ class GitHubUpdateManager {
                 requestMethod = "GET"
                 connectTimeout = 8000
                 readTimeout = 8000
-                setRequestProperty("User-Agent", "MeshExpressive-Android")
+                setRequestProperty("User-Agent", "MeshLite-Android")
                 setRequestProperty("Accept", "application/vnd.github+json")
             }
 
