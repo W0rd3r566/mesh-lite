@@ -1,8 +1,9 @@
-# Дневник МЭШ Expressive
+# МЭШ Лайт
 
 Быстрый, приватный клиент Московской электронной школы в дизайн-системе Material Design 3 Expressive с нулевым количеством встроенных трекеров.
 
-[![Последний релиз](https://img.shields.io/github/v/release/ametistik1337/mesh_expressive?label=версия&color=2563EB)](https://github.com/ametistik1337/mesh_expressive/releases/latest)
+МЭШл — форк проекта [«Дневник МЭШ Expressive»](https://github.com/ametistik1337/mesh_expressive).
+
 [![Платформа](https://img.shields.io/badge/Платформа-Android_8.0+-3DDC84.svg)](https://www.android.com/)
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.0-7F52FF.svg)](https://kotlinlang.org/)
 [![Compose](https://img.shields.io/badge/Jetpack_Compose-Material3_Expressive-4285F4.svg)](https://developer.android.com/jetpack/compose)
@@ -77,8 +78,8 @@
 ## Сборка и установка
 
 ```bash
-git clone https://github.com/ametistik1337/mesh_expressive.git
-cd mesh_expressive
+git clone https://github.com/W0rd3r566/mesh-lite.git
+cd mesh-lite
 ./gradlew assembleRelease
 ```
 
